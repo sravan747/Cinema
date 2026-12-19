@@ -5,6 +5,7 @@ import {
   Maximize2,
   Minus,
   Plus,
+  Trash2,
 } from 'lucide-react';
 import {
   ActorElement,
@@ -26,6 +27,8 @@ interface FloorPlanCanvasProps {
   roads: RoadSegment[];
   keyframes: Keyframe[];
   selectedId: string | null;
+  selectedWallId: string | null;
+  selectedRoadId: string | null;
   activeCameraId: string | null;
   activeTool: EditorTool;
   wallDrawType: WallType;
@@ -33,6 +36,8 @@ interface FloorPlanCanvasProps {
   snapToGrid: boolean;
   theme: 'light' | 'dark';
   onSelectElement: (id: string | null) => void;
+  onSelectWall: (id: string | null) => void;
+  onSelectRoad: (id: string | null) => void;
   onSelectCamera: (id: string) => void;
   onUpdateElement: (id: string, patch: Partial<SceneElement>) => void;
   onAddWall: (wall: Omit<WallSegment, 'id'>) => void;
@@ -51,6 +56,8 @@ export const FloorPlanCanvas: React.FC<FloorPlanCanvasProps> = ({
   roads,
   keyframes,
   selectedId,
+  selectedWallId,
+  selectedRoadId,
   activeCameraId,
   activeTool,
   wallDrawType,
@@ -58,6 +65,8 @@ export const FloorPlanCanvas: React.FC<FloorPlanCanvasProps> = ({
   snapToGrid,
   theme,
   onSelectElement,
+  onSelectWall,
+  onSelectRoad,
   onSelectCamera,
   onUpdateElement,
   onAddWall,
@@ -68,6 +77,7 @@ export const FloorPlanCanvas: React.FC<FloorPlanCanvasProps> = ({
   onToggle180Line,
 }) => {
   const containerRef = useRef<HTMLDivElement>(null);
+  const svgRef = useRef<SVGSVGElement>(null);
   const [size, setSize] = useState({ width: 800, height: 600 });
   const [zoom, setZoom] = useState(1);
   const [pan, setPan] = useState({ x: 0, y: 0 });
@@ -96,6 +106,7 @@ export const FloorPlanCanvas: React.FC<FloorPlanCanvasProps> = ({
         origPanX: number;
         origPanY: number;
         moved: boolean;
+        capturePointerId: number | null;
       }
     | {
         mode: 'draw-wall' | 'draw-road' | 'measure';
@@ -103,6 +114,8 @@ export const FloorPlanCanvas: React.FC<FloorPlanCanvasProps> = ({
         startZ: number;
         currX: number;
         currZ: number;
+        moved: boolean;
+        capturePointerId: number | null;
       }
     | null
   >(null);
@@ -169,7 +182,6 @@ export const FloorPlanCanvas: React.FC<FloorPlanCanvasProps> = ({
 
   const handlePointerDownCanvas = (e: React.PointerEvent<SVGSVGElement>) => {
     if (e.button === 1 || e.button === 2) {
-      e.currentTarget.setPointerCapture(e.pointerId);
       dragRef.current = {
         mode: 'pan',
         startClientX: e.clientX,
@@ -177,6 +189,7 @@ export const FloorPlanCanvas: React.FC<FloorPlanCanvasProps> = ({
         origPanX: pan.x,
         origPanY: pan.y,
         moved: false,
+        capturePointerId: e.pointerId,
       };
       return;
     }
@@ -188,7 +201,6 @@ export const FloorPlanCanvas: React.FC<FloorPlanCanvasProps> = ({
     const sz = snapValue(wz);
 
     if (activeTool === 'wall' || activeTool === 'road' || activeTool === 'measure') {
-      e.currentTarget.setPointerCapture(e.pointerId);
       const mode =
         activeTool === 'wall'
           ? 'draw-wall'
@@ -201,19 +213,13 @@ export const FloorPlanCanvas: React.FC<FloorPlanCanvasProps> = ({
         startZ: sz,
         currX: sx,
         currZ: sz,
+        moved: false,
+        capturePointerId: e.pointerId,
       };
-      setDraftLine({
-        kind: activeTool === 'wall' ? 'wall' : activeTool === 'road' ? 'road' : 'measure',
-        x1: sx,
-        z1: sz,
-        x2: sx,
-        z2: sz,
-      });
       return;
     }
 
-    // In Select mode, dragging empty floor pans; clicking without dragging deselects
-    e.currentTarget.setPointerCapture(e.pointerId);
+    // Defer setPointerCapture until actual drag begins so child click/dblclick events fire reliably
     dragRef.current = {
       mode: 'pan',
       startClientX: e.clientX,
@@ -221,6 +227,7 @@ export const FloorPlanCanvas: React.FC<FloorPlanCanvasProps> = ({
       origPanX: pan.x,
       origPanY: pan.y,
       moved: false,
+      capturePointerId: e.pointerId,
     };
   };
 
@@ -231,11 +238,23 @@ export const FloorPlanCanvas: React.FC<FloorPlanCanvasProps> = ({
     if (drag.mode === 'pan') {
       const dx = e.clientX - drag.startClientX;
       const dy = e.clientY - drag.startClientY;
-      if (Math.hypot(dx, dy) > 3) drag.moved = true;
-      setPan({
-        x: drag.origPanX + dx,
-        y: drag.origPanY + dy,
-      });
+      if (Math.hypot(dx, dy) > 3) {
+        drag.moved = true;
+        if (drag.capturePointerId !== null) {
+          try {
+            e.currentTarget.setPointerCapture(drag.capturePointerId);
+          } catch {
+            // ignore
+          }
+          drag.capturePointerId = null;
+        }
+      }
+      if (drag.moved) {
+        setPan({
+          x: drag.origPanX + dx,
+          y: drag.origPanY + dy,
+        });
+      }
       return;
     }
 
@@ -273,15 +292,28 @@ export const FloorPlanCanvas: React.FC<FloorPlanCanvasProps> = ({
         if (Math.abs(dx) > Math.abs(dz) * 2) tz = drag.startZ;
         else if (Math.abs(dz) > Math.abs(dx) * 2) tx = drag.startX;
       }
+      if (!drag.moved && Math.hypot(tx - drag.startX, tz - drag.startZ) > 0.15) {
+        drag.moved = true;
+        if (drag.capturePointerId !== null) {
+          try {
+            e.currentTarget.setPointerCapture(drag.capturePointerId);
+          } catch {
+            // ignore
+          }
+          drag.capturePointerId = null;
+        }
+      }
       drag.currX = tx;
       drag.currZ = tz;
-      setDraftLine({
-        kind: drag.mode === 'draw-wall' ? 'wall' : drag.mode === 'draw-road' ? 'road' : 'measure',
-        x1: drag.startX,
-        z1: drag.startZ,
-        x2: tx,
-        z2: tz,
-      });
+      if (drag.moved) {
+        setDraftLine({
+          kind: drag.mode === 'draw-wall' ? 'wall' : drag.mode === 'draw-road' ? 'road' : 'measure',
+          x1: drag.startX,
+          z1: drag.startZ,
+          x2: tx,
+          z2: tz,
+        });
+      }
     }
   };
 
@@ -319,6 +351,8 @@ export const FloorPlanCanvas: React.FC<FloorPlanCanvasProps> = ({
       setDraftLine(null);
     } else if (drag.mode === 'pan' && !drag.moved) {
       onSelectElement(null);
+      onSelectWall(null);
+      onSelectRoad(null);
     }
 
     try {
@@ -332,6 +366,11 @@ export const FloorPlanCanvas: React.FC<FloorPlanCanvasProps> = ({
   const startElementMove = (e: React.PointerEvent, el: SceneElement) => {
     if (activeTool !== 'select' || e.button !== 0) return;
     e.stopPropagation();
+    try {
+      svgRef.current?.setPointerCapture(e.pointerId);
+    } catch {
+      // ignore
+    }
     onSelectElement(el.id);
     if (el.kind === 'camera') {
       onSelectCamera(el.id);
@@ -350,6 +389,11 @@ export const FloorPlanCanvas: React.FC<FloorPlanCanvasProps> = ({
   const startElementRotate = (e: React.PointerEvent, el: SceneElement) => {
     if (e.button !== 0) return;
     e.stopPropagation();
+    try {
+      svgRef.current?.setPointerCapture(e.pointerId);
+    } catch {
+      // ignore
+    }
     dragRef.current = {
       mode: 'rotate',
       elementId: el.id,
@@ -412,6 +456,7 @@ export const FloorPlanCanvas: React.FC<FloorPlanCanvasProps> = ({
       onContextMenu={(e) => e.preventDefault()}
     >
       <svg
+        ref={svgRef}
         width={size.width}
         height={size.height}
         className={`block w-full h-full ${
@@ -484,20 +529,37 @@ export const FloorPlanCanvas: React.FC<FloorPlanCanvasProps> = ({
             const p1 = worldToScreen(road.x1, road.z1);
             const p2 = worldToScreen(road.x2, road.z2);
             const wPx = road.width * ppm;
+            const isSelected = road.id === selectedRoadId;
             return (
               <g
                 key={road.id}
-                onDoubleClick={() => onDeleteRoad(road.id)}
+                onPointerDown={(e) => {
+                  if (activeTool === 'select' && e.button === 0) {
+                    e.stopPropagation();
+                    onSelectRoad(road.id);
+                  }
+                }}
+                onClick={(e) => {
+                  if (activeTool === 'select') {
+                    e.stopPropagation();
+                    onSelectRoad(road.id);
+                  }
+                }}
+                onDoubleClick={(e) => {
+                  e.stopPropagation();
+                  onDeleteRoad(road.id);
+                }}
                 className="cursor-pointer"
               >
-                <title>Double-click to remove road</title>
+                <title>Click to select · Press Delete or Double-click to remove road</title>
                 <line
                   x1={p1.sx}
                   y1={p1.sy}
                   x2={p2.sx}
                   y2={p2.sy}
-                  stroke={isDark ? '#1E2026' : '#D4D4D8'}
+                  stroke={isSelected ? '#E07A2E' : isDark ? '#1E2026' : '#D4D4D8'}
                   strokeWidth={wPx + 1.8 * ppm}
+                  strokeOpacity={isSelected ? 0.55 : 1}
                 />
                 <line
                   x1={p1.sx}
@@ -512,9 +574,9 @@ export const FloorPlanCanvas: React.FC<FloorPlanCanvasProps> = ({
                   y1={p1.sy}
                   x2={p2.sx}
                   y2={p2.sy}
-                  stroke="#F59E0B"
-                  strokeOpacity={0.6}
-                  strokeWidth={2}
+                  stroke={isSelected ? '#E07A2E' : '#F59E0B'}
+                  strokeOpacity={isSelected ? 0.95 : 0.6}
+                  strokeWidth={isSelected ? 3 : 2}
                   strokeDasharray="10 10"
                 />
               </g>
@@ -558,32 +620,60 @@ export const FloorPlanCanvas: React.FC<FloorPlanCanvasProps> = ({
           {walls.map((wall) => {
             const p1 = worldToScreen(wall.x1, wall.z1);
             const p2 = worldToScreen(wall.x2, wall.z2);
-            const strokeColor =
-              wall.wallType === 'window'
-                ? '#0284C7'
-                : wall.wallType === 'door'
-                ? '#C26D3D'
-                : wall.wallType === 'archway'
-                ? '#7C3AED'
-                : isDark
-                ? '#A1A1AA'
-                : '#27272A';
+            const isSelected = wall.id === selectedWallId;
+            const strokeColor = isSelected
+              ? '#E07A2E'
+              : wall.wallType === 'window'
+              ? '#0284C7'
+              : wall.wallType === 'door'
+              ? '#C26D3D'
+              : wall.wallType === 'archway'
+              ? '#7C3AED'
+              : isDark
+              ? '#A1A1AA'
+              : '#27272A';
             return (
               <g
                 key={wall.id}
-                onDoubleClick={() => onDeleteWall(wall.id)}
+                onPointerDown={(e) => {
+                  if (activeTool === 'select' && e.button === 0) {
+                    e.stopPropagation();
+                    onSelectWall(wall.id);
+                  }
+                }}
+                onClick={(e) => {
+                  if (activeTool === 'select') {
+                    e.stopPropagation();
+                    onSelectWall(wall.id);
+                  }
+                }}
+                onDoubleClick={(e) => {
+                  e.stopPropagation();
+                  onDeleteWall(wall.id);
+                }}
                 className="cursor-pointer"
               >
                 <title>
-                  {wall.wallType.toUpperCase()} Wall (Double-click to remove)
+                  {wall.wallType.toUpperCase()} Wall (Click to select · Delete or Double-click to remove)
                 </title>
+                {/* Wide invisible hit target so thin walls are easy to click & double-click */}
                 <line
                   x1={p1.sx}
                   y1={p1.sy}
                   x2={p2.sx}
                   y2={p2.sy}
-                  stroke={isDark ? '#0B0B0D' : '#FFFFFF'}
-                  strokeWidth={Math.max(8, wall.thickness * ppm + 4)}
+                  stroke="transparent"
+                  strokeWidth={Math.max(18, wall.thickness * ppm + 12)}
+                  strokeLinecap="square"
+                />
+                <line
+                  x1={p1.sx}
+                  y1={p1.sy}
+                  x2={p2.sx}
+                  y2={p2.sy}
+                  stroke={isSelected ? '#E07A2E' : isDark ? '#0B0B0D' : '#FFFFFF'}
+                  strokeOpacity={isSelected ? 0.35 : 1}
+                  strokeWidth={Math.max(isSelected ? 12 : 8, wall.thickness * ppm + (isSelected ? 8 : 4))}
                   strokeLinecap="square"
                 />
                 <line
@@ -1009,7 +1099,7 @@ export const FloorPlanCanvas: React.FC<FloorPlanCanvasProps> = ({
       </svg>
 
       {/* Minimalist Floor Plan Tag */}
-      <div className="absolute top-2.5 left-2.5 flex items-center gap-2 pointer-events-auto">
+      <div className="absolute top-2.5 left-2.5 flex flex-wrap items-center gap-2 pointer-events-auto">
         <span className="rounded bg-[#f7f8fa]/95 dark:bg-[#1f2126]/95 border border-[#cfd4dc] dark:border-[#2e3138] px-2 py-0.5 text-[10px] font-medium text-zinc-600 dark:text-zinc-300 font-mono-tabular shadow-xs">
           Floor Plan · 1sq = 1m
         </span>
@@ -1021,6 +1111,26 @@ export const FloorPlanCanvas: React.FC<FloorPlanCanvasProps> = ({
               ? 'Drag to draw road · Double-click road to remove'
               : 'Drag between two points to measure'}
           </span>
+        )}
+        {selectedWallId && (
+          <button
+            onClick={() => onDeleteWall(selectedWallId)}
+            className="flex items-center gap-1 rounded bg-red-600 hover:bg-red-500 text-white px-2 py-0.5 text-[10px] font-medium shadow-xs cursor-pointer"
+            title="Delete selected wall (Del)"
+          >
+            <Trash2 className="w-3 h-3" />
+            Delete Wall
+          </button>
+        )}
+        {selectedRoadId && (
+          <button
+            onClick={() => onDeleteRoad(selectedRoadId)}
+            className="flex items-center gap-1 rounded bg-red-600 hover:bg-red-500 text-white px-2 py-0.5 text-[10px] font-medium shadow-xs cursor-pointer"
+            title="Delete selected road (Del)"
+          >
+            <Trash2 className="w-3 h-3" />
+            Delete Road
+          </button>
         )}
       </div>
 

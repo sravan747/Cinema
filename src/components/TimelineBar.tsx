@@ -170,25 +170,27 @@ export const TimelineBar: React.FC<TimelineBarProps> = ({
             Key (K)
           </button>
 
-          {selectedKeyframes.length > 0 && (
-            <div className="hidden md:flex items-center gap-1 text-[10px] text-zinc-500 dark:text-zinc-400">
-              <span>{selectedKeyframes.length}k</span>
-              {selectedKeyframes.find((k) => Math.abs(k.time - currentTime) < 0.08) && (
-                <button
-                  onClick={() => {
-                    const hit = selectedKeyframes.find(
-                      (k) => Math.abs(k.time - currentTime) < 0.08
-                    );
-                    if (hit) onDeleteKeyframe(hit.id);
-                  }}
-                  className="rounded p-0.5 text-red-500 hover:bg-red-500/15 cursor-pointer"
-                  title="Remove keyframe at playhead"
-                >
-                  <Trash2 className="w-3 h-3" />
-                </button>
-              )}
-            </div>
-          )}
+          {selectedKeyframes.length > 0 && (() => {
+            const activeKf = selectedKeyframes.find(
+              (k) => Math.abs(k.time - currentTime) < 0.12
+            );
+            return (
+              <div className="flex items-center gap-1 text-[10px] text-zinc-500 dark:text-zinc-400">
+                <span className="font-mono-tabular">{selectedKeyframes.length}k</span>
+                {activeKf && (
+                  <button
+                    type="button"
+                    onClick={() => onDeleteKeyframe(activeKf.id)}
+                    className="flex items-center gap-0.5 rounded-lg bg-red-500/15 px-1.5 py-0.5 text-[10px] font-medium text-red-600 dark:text-red-400 hover:bg-red-500/25 cursor-pointer whitespace-nowrap"
+                    title={`Delete keyframe @ ${activeKf.time.toFixed(2)}s`}
+                  >
+                    <Trash2 className="w-3 h-3" />
+                    <span>Del</span>
+                  </button>
+                )}
+              </div>
+            );
+          })()}
 
           <select
             value={duration}
@@ -244,24 +246,44 @@ export const TimelineBar: React.FC<TimelineBarProps> = ({
           />
         ))}
 
-        {selectedKeyframes.map((k) => (
-          <button
-            key={k.id}
-            onClick={(e) => {
-              e.stopPropagation();
-              onSeek(k.time);
-            }}
-            onDoubleClick={(e) => {
-              e.stopPropagation();
-              onDeleteKeyframe(k.id);
-            }}
-            className="absolute top-1/2 -translate-x-1/2 -translate-y-1/2 z-10 p-1 cursor-pointer"
-            style={{ left: `${(k.time / duration) * 100}%` }}
-            title={`Keyframe @ ${k.time.toFixed(2)}s (Click to jump, Double-click to remove)`}
-          >
-            <span className="block w-2.5 h-2.5 rotate-45 bg-[#E07A2E] border border-white dark:border-[#16171a]" />
-          </button>
-        ))}
+        {selectedKeyframes.map((k) => {
+          const isNearPlayhead = Math.abs(k.time - currentTime) < 0.12;
+          return (
+            <button
+              key={k.id}
+              type="button"
+              onPointerDown={(e) => {
+                // Prevent trackRef setPointerCapture from swallowing click/dblclick
+                e.stopPropagation();
+              }}
+              onClick={(e) => {
+                e.stopPropagation();
+                onSeek(k.time);
+              }}
+              onDoubleClick={(e) => {
+                e.stopPropagation();
+                onDeleteKeyframe(k.id);
+              }}
+              onContextMenu={(e) => {
+                e.preventDefault();
+                e.stopPropagation();
+                onDeleteKeyframe(k.id);
+              }}
+              className="absolute top-1/2 -translate-x-1/2 -translate-y-1/2 z-10 p-1.5 cursor-pointer group"
+              style={{ left: `${(k.time / duration) * 100}%` }}
+              title={`Keyframe @ ${k.time.toFixed(2)}s (Click to jump · Double-click or Right-click to remove)`}
+              aria-label={`Keyframe at ${k.time.toFixed(2)} seconds`}
+            >
+              <span
+                className={`block rotate-45 border transition-transform ${
+                  isNearPlayhead
+                    ? 'w-3 h-3 bg-white dark:bg-[#fff7ed] border-[#E07A2E] ring-2 ring-[#E07A2E]/60 scale-110'
+                    : 'w-2.5 h-2.5 bg-[#E07A2E] border-white dark:border-[#16171a] group-hover:scale-125'
+                }`}
+              />
+            </button>
+          );
+        })}
 
         <div
           className="absolute top-0 bottom-0 w-0.5 bg-[#E07A2E] z-20 pointer-events-none"

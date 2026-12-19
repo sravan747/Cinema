@@ -13,9 +13,13 @@ import {
   DEFAULT_COLOR_GRADE,
   EnvironmentPreset,
   FloorMaterial,
+  Keyframe,
   LightFixtureType,
   RigType,
+  RoadSegment,
   SceneElement,
+  WallSegment,
+  WallType,
 } from '../types/previs';
 import {
   CAMERA_SENSORS,
@@ -30,16 +34,29 @@ import {
   COLOR_MODE_PRESETS,
   getEffectiveGrade,
 } from '../utils/colorGrading';
+import { formatTimecode } from '../utils/interpolation';
 
 interface InspectorPanelProps {
   selectedElement: SceneElement | null;
+  selectedWall: WallSegment | null;
+  selectedRoad: RoadSegment | null;
   allElements: SceneElement[];
+  keyframes: Keyframe[];
+  currentTime: number;
+  fps: number;
   environment: EnvironmentPreset;
   floorMaterial: FloorMaterial;
   ambientLight: number;
   onUpdateElement: (id: string, patch: Partial<SceneElement>) => void;
   onDuplicateElement: (id: string) => void;
   onDeleteElement: (id: string) => void;
+  onUpdateWall: (id: string, patch: Partial<WallSegment>) => void;
+  onDeleteWall: (id: string) => void;
+  onUpdateRoad: (id: string, patch: Partial<RoadSegment>) => void;
+  onDeleteRoad: (id: string) => void;
+  onSeek: (time: number) => void;
+  onDeleteKeyframe: (id: string) => void;
+  onClearElementKeyframes: (elementId: string) => void;
   onChangeEnvironment: (env: EnvironmentPreset) => void;
   onChangeFloor: (floor: FloorMaterial) => void;
   onChangeAmbient: (val: number) => void;
@@ -51,18 +68,169 @@ const INPUT_CLASS =
 
 export const InspectorPanel: React.FC<InspectorPanelProps> = ({
   selectedElement,
+  selectedWall,
+  selectedRoad,
   allElements,
+  keyframes,
+  currentTime,
+  fps,
   environment,
   floorMaterial,
   ambientLight,
   onUpdateElement,
   onDuplicateElement,
   onDeleteElement,
+  onUpdateWall,
+  onDeleteWall,
+  onUpdateRoad,
+  onDeleteRoad,
+  onSeek,
+  onDeleteKeyframe,
+  onClearElementKeyframes,
   onChangeEnvironment,
   onChangeFloor,
   onChangeAmbient,
   onOpenSetBuilder,
 }) => {
+  if (selectedWall) {
+    const lengthM = Math.hypot(selectedWall.x2 - selectedWall.x1, selectedWall.z2 - selectedWall.z1);
+    return (
+      <div className="h-full overflow-y-auto p-3 space-y-3 text-[11px]">
+        <div className="flex items-start justify-between gap-2 pb-2.5 border-b border-[#cfd4dc] dark:border-[#2e3138]">
+          <div className="min-w-0 flex-1">
+            <h2 className="text-xs font-semibold text-zinc-900 dark:text-zinc-100 capitalize">
+              {selectedWall.wallType} Wall
+            </h2>
+            <div className="mt-0.5 text-[10px] text-zinc-500 dark:text-zinc-400 font-mono-tabular">
+              Length {lengthM.toFixed(2)}m
+            </div>
+          </div>
+          <button
+            onClick={() => onDeleteWall(selectedWall.id)}
+            className="rounded p-1 text-red-500 hover:bg-red-500/15 cursor-pointer"
+            title="Delete Wall (Del)"
+            aria-label="Delete wall"
+          >
+            <Trash2 className="w-3.5 h-3.5" />
+          </button>
+        </div>
+
+        <div>
+          <label className="block text-[10px] text-zinc-500 dark:text-zinc-400 mb-1">
+            Wall Type
+          </label>
+          <div className="grid grid-cols-2 gap-1">
+            {(['solid', 'door', 'window', 'archway'] as WallType[]).map((wt) => (
+              <button
+                key={wt}
+                onClick={() => onUpdateWall(selectedWall.id, { wallType: wt })}
+                className={`rounded py-1 capitalize text-[10px] font-medium cursor-pointer ${
+                  selectedWall.wallType === wt
+                    ? 'bg-[#C85A17] dark:bg-[#E07A2E] text-white font-semibold'
+                    : 'bg-white dark:bg-[#16171a] border border-[#cfd4dc] dark:border-[#2e3138] text-zinc-700 dark:text-zinc-300'
+                }`}
+              >
+                {wt}
+              </button>
+            ))}
+          </div>
+        </div>
+
+        <div className="grid grid-cols-2 gap-2">
+          <NumberField
+            label="Height (m)"
+            value={selectedWall.height}
+            step={0.1}
+            min={0.5}
+            max={10}
+            onChange={(v) => onUpdateWall(selectedWall.id, { height: v })}
+          />
+          <NumberField
+            label="Thickness (m)"
+            value={selectedWall.thickness}
+            step={0.05}
+            min={0.05}
+            max={1.0}
+            onChange={(v) => onUpdateWall(selectedWall.id, { thickness: v })}
+          />
+        </div>
+
+        <div>
+          <label className="block text-[10px] text-zinc-500 dark:text-zinc-400 mb-1">
+            Surface Color
+          </label>
+          <input
+            type="color"
+            value={selectedWall.color}
+            onChange={(e) => onUpdateWall(selectedWall.id, { color: e.target.value })}
+            className="w-full h-7 rounded border border-[#cfd4dc] dark:border-[#2e3138] bg-transparent cursor-pointer"
+          />
+        </div>
+
+        <button
+          onClick={() => onDeleteWall(selectedWall.id)}
+          className="w-full flex items-center justify-center gap-1.5 rounded-md bg-red-600 hover:bg-red-500 py-1.5 text-[11px] font-semibold text-white cursor-pointer"
+        >
+          <Trash2 className="w-3.5 h-3.5" />
+          Delete Wall
+        </button>
+      </div>
+    );
+  }
+
+  if (selectedRoad) {
+    const lengthM = Math.hypot(selectedRoad.x2 - selectedRoad.x1, selectedRoad.z2 - selectedRoad.z1);
+    return (
+      <div className="h-full overflow-y-auto p-3 space-y-3 text-[11px]">
+        <div className="flex items-start justify-between gap-2 pb-2.5 border-b border-[#cfd4dc] dark:border-[#2e3138]">
+          <div className="min-w-0 flex-1">
+            <h2 className="text-xs font-semibold text-zinc-900 dark:text-zinc-100">
+              Road Segment
+            </h2>
+            <div className="mt-0.5 text-[10px] text-zinc-500 dark:text-zinc-400 font-mono-tabular">
+              Length {lengthM.toFixed(2)}m
+            </div>
+          </div>
+          <button
+            onClick={() => onDeleteRoad(selectedRoad.id)}
+            className="rounded p-1 text-red-500 hover:bg-red-500/15 cursor-pointer"
+            title="Delete Road (Del)"
+            aria-label="Delete road"
+          >
+            <Trash2 className="w-3.5 h-3.5" />
+          </button>
+        </div>
+
+        <NumberField
+          label="Road Width (m)"
+          value={selectedRoad.width}
+          step={0.5}
+          min={2}
+          max={20}
+          onChange={(v) => onUpdateRoad(selectedRoad.id, { width: v })}
+        />
+
+        <label className="flex items-center justify-between text-zinc-700 dark:text-zinc-300 cursor-pointer pt-0.5">
+          <span>Show Crosswalk</span>
+          <input
+            type="checkbox"
+            checked={selectedRoad.hasCrosswalk}
+            onChange={(e) => onUpdateRoad(selectedRoad.id, { hasCrosswalk: e.target.checked })}
+            className="accent-[#E07A2E]"
+          />
+        </label>
+
+        <button
+          onClick={() => onDeleteRoad(selectedRoad.id)}
+          className="w-full flex items-center justify-center gap-1.5 rounded-md bg-red-600 hover:bg-red-500 py-1.5 text-[11px] font-semibold text-white cursor-pointer"
+        >
+          <Trash2 className="w-3.5 h-3.5" />
+          Delete Road
+        </button>
+      </div>
+    );
+  }
+
   if (!selectedElement) {
     return (
       <div className="h-full overflow-y-auto p-3 space-y-4 text-[11px]">
@@ -476,6 +644,62 @@ export const InspectorPanel: React.FC<InspectorPanelProps> = ({
           </div>
         </div>
       )}
+
+      {(() => {
+        const elKeyframes = keyframes
+          .filter((k) => k.elementId === selectedElement.id)
+          .sort((a, b) => a.time - b.time);
+        if (elKeyframes.length === 0) return null;
+        return (
+          <div className="space-y-1.5 pt-2 border-t border-[#cfd4dc] dark:border-[#2e3138]">
+            <div className="flex items-center justify-between">
+              <span className="text-[10px] font-semibold uppercase tracking-wide text-zinc-500 dark:text-zinc-400">
+                Keyframes ({elKeyframes.length})
+              </span>
+              <button
+                type="button"
+                onClick={() => onClearElementKeyframes(selectedElement.id)}
+                className="text-[10px] font-medium text-red-500 hover:underline cursor-pointer"
+              >
+                Clear All
+              </button>
+            </div>
+            <div className="space-y-1 max-h-36 overflow-y-auto">
+              {elKeyframes.map((k) => {
+                const isNear = Math.abs(k.time - currentTime) < 0.12;
+                return (
+                  <div
+                    key={k.id}
+                    className={`flex items-center justify-between rounded-md px-2 py-1 text-[10px] border ${
+                      isNear
+                        ? 'border-[#E07A2E] bg-[#E07A2E]/10 text-zinc-900 dark:text-zinc-100'
+                        : 'border-[#cfd4dc] dark:border-[#2e3138] bg-white dark:bg-[#16171a] text-zinc-700 dark:text-zinc-300'
+                    }`}
+                  >
+                    <button
+                      type="button"
+                      onClick={() => onSeek(k.time)}
+                      className="flex-1 text-left font-mono-tabular cursor-pointer"
+                      title="Jump to this keyframe"
+                    >
+                      {formatTimecode(k.time, fps)} · ({k.x.toFixed(1)}, {k.z.toFixed(1)})
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => onDeleteKeyframe(k.id)}
+                      className="ml-1 rounded p-0.5 text-red-500 hover:bg-red-500/15 cursor-pointer"
+                      title="Delete keyframe"
+                      aria-label={`Delete keyframe at ${k.time.toFixed(2)} seconds`}
+                    >
+                      <Trash2 className="w-3 h-3" />
+                    </button>
+                  </div>
+                );
+              })}
+            </div>
+          </div>
+        );
+      })()}
     </div>
   );
 };

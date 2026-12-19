@@ -44,6 +44,7 @@ import {
   PrevisProject,
   PropElement,
   PropType,
+  RoadSegment,
   SceneElement,
   ShotSnapshot,
   ViewfinderHUDSettings,
@@ -57,7 +58,7 @@ import {
 } from './data/assetCatalog';
 import { SCENE_PRESETS } from './data/presets';
 import { estimateShotSize, getSensorById } from './data/cameraDatabase';
-import { evaluateSceneAtTime, formatTimecode } from './utils/interpolation';
+import { evaluateSceneAtTime, formatTimecode, interpolateElementAtTime } from './utils/interpolation';
 import {
   clearLocalWorkspaceDraft,
   clearRecentScenesCookie,
@@ -132,6 +133,8 @@ export default function App() {
     );
     return firstCam?.id ?? null;
   });
+  const [selectedWallId, setSelectedWallId] = useState<string | null>(null);
+  const [selectedRoadId, setSelectedRoadId] = useState<string | null>(null);
 
   const [activeCameraId, setActiveCameraId] = useState<string | null>(() => {
     const firstCam = (loadProjectLocal() ?? SCENE_PRESETS[0].build()).elements.find(
@@ -187,6 +190,10 @@ export default function App() {
   const keyNoticeTimerRef = useRef<number | null>(null);
   const latestProjectRef = useRef<PrevisProject>(project);
   latestProjectRef.current = project;
+  const currentTimeRef = useRef(currentTime);
+  currentTimeRef.current = currentTime;
+  const easingRef = useRef(easing);
+  easingRef.current = easing;
 
   // Debounced localStorage persistence (skipped in Clear-on-Close private session mode)
   useEffect(() => {
@@ -263,6 +270,16 @@ export default function App() {
     [evaluatedElements, selectedId]
   );
 
+  const selectedWall = useMemo(
+    () => project.walls.find((w) => w.id === selectedWallId) ?? null,
+    [project.walls, selectedWallId]
+  );
+
+  const selectedRoad = useMemo(
+    () => project.roads.find((r) => r.id === selectedRoadId) ?? null,
+    [project.roads, selectedRoadId]
+  );
+
   const activeCameraElement = useMemo(
     () =>
       evaluatedElements.find(
@@ -297,44 +314,96 @@ export default function App() {
     return () => cancelAnimationFrame(raf);
   }, [isPlaying, isLooping, project.duration]);
 
-  const updateElement = useCallback(
-    (id: string, patch: Partial<SceneElement>) => {
-      setProject((prev) => {
-        const hasKeyframes = prev.keyframes.some((k) => k.elementId === id);
-        const updatedKeyframes = hasKeyframes
-          ? prev.keyframes.map((k) => {
-              if (k.elementId === id && Math.abs(k.time - currentTime) < 0.08) {
-                return {
-                  ...k,
-                  x: patch.x ?? k.x,
-                  y: patch.y ?? k.y,
-                  z: patch.z ?? k.z,
-                  rotation: patch.rotation ?? k.rotation,
-                  tilt: (patch as Partial<CameraElement>).tilt ?? k.tilt,
-                  focalLength:
-                    (patch as Partial<CameraElement>).focalLength ?? k.focalLength,
-                  focusDistance:
-                    (patch as Partial<CameraElement>).focusDistance ?? k.focusDistance,
-                  intensity:
-                    (patch as Partial<LightElement>).intensity ?? k.intensity,
-                };
+  const updateElement = useCallback((id: string, patch: Partial<SceneElement>) => {
+    const t = Number(currentTimeRef.current.toFixed(2));
+    const camPatch = patch as Partial<CameraElement>;
+    const lightPatch = patch as Partial<LightElement>;
+    const hasAnimatablePatch =
+      patch.x !== undefined ||
+      patch.y !== undefined ||
+      patch.z !== undefined ||
+      patch.rotation !== undefined ||
+      camPatch.tilt !== undefined ||
+      camPatch.focalLength !== undefined ||
+      camPatch.focusDistance !== undefined ||
+      lightPatch.intensity !== undefined;
+
+    setProject((prev) => {
+      const targetEl = prev.elements.find((e) => e.id === id);
+      if (!targetEl) return prev;
+
+      const hasKeyframes = prev.keyframes.some((k) => k.elementId === id);
+
+      if (hasKeyframes && hasAnimatablePatch) {
+        // Evaluate pose at playhead so we never lose other channels when inserting/updating a keyframe
+        const evalEl = interpolateElementAtTime(targetEl, prev.keyframes, t);
+        const merged = { ...evalEl, ...patch } as SceneElement;
+        const existingIdx = prev.keyframes.findIndex(
+          (k) => k.elementId === id && Math.abs(k.time - t) < 0.12
+        );
+
+        const nextKf: Keyframe = {
+          id: existingIdx >= 0 ? prev.keyframes[existingIdx].id : uid('kf'),
+          elementId: id,
+          time: existingIdx >= 0 ? prev.keyframes[existingIdx].time : t,
+          easing: existingIdx >= 0 ? prev.keyframes[existingIdx].easing : easingRef.current,
+          x: merged.x,
+          y: merged.y,
+          z: merged.z,
+          rotation: merged.rotation,
+          ...(merged.kind === 'camera'
+            ? {
+                tilt: merged.tilt,
+                focalLength: merged.focalLength,
+                focusDistance: merged.focusDistance,
               }
-              return k;
-            })
-          : prev.keyframes;
+            : {}),
+          ...(merged.kind === 'light'
+            ? {
+                tilt: merged.tilt,
+                intensity: merged.intensity,
+              }
+            : {}),
+        };
+
+        const updatedKeyframes = [...prev.keyframes];
+        if (existingIdx >= 0) updatedKeyframes[existingIdx] = nextKf;
+        else updatedKeyframes.push(nextKf);
+
+        // Preserve base transform on prev.elements so parent-locked camera offsets stay accurate,
+        // while still applying any non-animatable fields in the same patch.
+        const nonAnimPatch: Record<string, unknown> = { ...patch };
+        delete nonAnimPatch.x;
+        delete nonAnimPatch.y;
+        delete nonAnimPatch.z;
+        delete nonAnimPatch.rotation;
+        delete nonAnimPatch.tilt;
+        delete nonAnimPatch.focalLength;
+        delete nonAnimPatch.focusDistance;
+        delete nonAnimPatch.intensity;
+        const hasNonAnimPatch = Object.keys(nonAnimPatch).length > 0;
 
         return {
           ...prev,
           updatedAt: Date.now(),
           keyframes: updatedKeyframes,
-          elements: prev.elements.map((el) =>
-            el.id === id ? ({ ...el, ...patch } as SceneElement) : el
-          ),
+          elements: hasNonAnimPatch
+            ? prev.elements.map((el) =>
+                el.id === id ? ({ ...el, ...nonAnimPatch } as SceneElement) : el
+              )
+            : prev.elements,
         };
-      });
-    },
-    [currentTime]
-  );
+      }
+
+      return {
+        ...prev,
+        updatedAt: Date.now(),
+        elements: prev.elements.map((el) =>
+          el.id === id ? ({ ...el, ...patch } as SceneElement) : el
+        ),
+      };
+    });
+  }, []);
 
   const addKeyframeForSelected = useCallback(() => {
     const target = selectedElement ?? activeCameraElement;
@@ -349,7 +418,7 @@ export default function App() {
     const t = Number(currentTime.toFixed(2));
     setProject((prev) => {
       const existingIdx = prev.keyframes.findIndex(
-        (k) => k.elementId === target.id && Math.abs(k.time - t) < 0.08
+        (k) => k.elementId === target.id && Math.abs(k.time - t) < 0.12
       );
       const nextKf: Keyframe = {
         id: existingIdx >= 0 ? prev.keyframes[existingIdx].id : uid('kf'),
@@ -515,6 +584,127 @@ export default function App() {
     [project.elements]
   );
 
+  const deleteWall = useCallback((id: string) => {
+    setProject((prev) => ({
+      ...prev,
+      walls: prev.walls.filter((w) => w.id !== id),
+      updatedAt: Date.now(),
+    }));
+    setSelectedWallId((cur) => (cur === id ? null : cur));
+    showTimedKeyframeNotice('Wall removed');
+  }, [showTimedKeyframeNotice]);
+
+  const deleteRoad = useCallback((id: string) => {
+    setProject((prev) => ({
+      ...prev,
+      roads: prev.roads.filter((r) => r.id !== id),
+      updatedAt: Date.now(),
+    }));
+    setSelectedRoadId((cur) => (cur === id ? null : cur));
+    showTimedKeyframeNotice('Road removed');
+  }, [showTimedKeyframeNotice]);
+
+  const updateWall = useCallback((id: string, patch: Partial<WallSegment>) => {
+    setProject((prev) => ({
+      ...prev,
+      walls: prev.walls.map((w) => (w.id === id ? { ...w, ...patch } : w)),
+      updatedAt: Date.now(),
+    }));
+  }, []);
+
+  const updateRoad = useCallback((id: string, patch: Partial<RoadSegment>) => {
+    setProject((prev) => ({
+      ...prev,
+      roads: prev.roads.map((r) => (r.id === id ? { ...r, ...patch } : r)),
+      updatedAt: Date.now(),
+    }));
+  }, []);
+
+  const deleteKeyframe = useCallback((id: string) => {
+    const targetKf = latestProjectRef.current.keyframes.find((k) => k.id === id);
+    setProject((prev) => {
+      const removed = prev.keyframes.find((k) => k.id === id);
+      if (!removed) return prev;
+      const nextKeyframes = prev.keyframes.filter((k) => k.id !== id);
+      const stillHasTracks = nextKeyframes.some((k) => k.elementId === removed.elementId);
+
+      // If deleting the last keyframe for an element, preserve its pose on prev.elements
+      const nextElements = stillHasTracks
+        ? prev.elements
+        : prev.elements.map((el) => {
+            if (el.id !== removed.elementId) return el;
+            const out: SceneElement = {
+              ...el,
+              x: removed.x,
+              y: removed.y,
+              z: removed.z,
+              rotation: removed.rotation,
+            };
+            if (out.kind === 'camera') {
+              if (removed.tilt !== undefined) out.tilt = removed.tilt;
+              if (removed.focalLength !== undefined) out.focalLength = removed.focalLength;
+              if (removed.focusDistance !== undefined) out.focusDistance = removed.focusDistance;
+            } else if (out.kind === 'light') {
+              if (removed.tilt !== undefined) out.tilt = removed.tilt;
+              if (removed.intensity !== undefined) out.intensity = removed.intensity;
+            }
+            return out;
+          });
+
+      return {
+        ...prev,
+        elements: nextElements,
+        keyframes: nextKeyframes,
+        updatedAt: Date.now(),
+      };
+    });
+    if (targetKf) {
+      showTimedKeyframeNotice(
+        `Removed keyframe @ ${formatTimecode(targetKf.time, latestProjectRef.current.fps)}`
+      );
+    }
+  }, [showTimedKeyframeNotice]);
+
+  const clearElementKeyframes = useCallback((elementId: string) => {
+    const t = currentTimeRef.current;
+    setProject((prev) => {
+      const el = prev.elements.find((e) => e.id === elementId);
+      if (!el) return prev;
+      const evalEl = interpolateElementAtTime(el, prev.keyframes, t);
+      return {
+        ...prev,
+        elements: prev.elements.map((e) => (e.id === elementId ? evalEl : e)),
+        keyframes: prev.keyframes.filter((k) => k.elementId !== elementId),
+        updatedAt: Date.now(),
+      };
+    });
+    showTimedKeyframeNotice('All keyframes cleared');
+  }, [showTimedKeyframeNotice]);
+
+  const selectElement = useCallback((id: string | null) => {
+    setSelectedId(id);
+    if (id !== null) {
+      setSelectedWallId(null);
+      setSelectedRoadId(null);
+    }
+  }, []);
+
+  const selectWall = useCallback((id: string | null) => {
+    setSelectedWallId(id);
+    if (id !== null) {
+      setSelectedId(null);
+      setSelectedRoadId(null);
+    }
+  }, []);
+
+  const selectRoad = useCallback((id: string | null) => {
+    setSelectedRoadId(id);
+    if (id !== null) {
+      setSelectedId(null);
+      setSelectedWallId(null);
+    }
+  }, []);
+
   const deleteElement = useCallback(
     (id: string) => {
       setProject((prev) => ({
@@ -572,7 +762,13 @@ export default function App() {
         e.preventDefault();
         if (selectedId) duplicateElement(selectedId);
       } else if (e.key === 'Delete' || e.key === 'Backspace') {
-        if (selectedId) {
+        if (selectedWallId) {
+          e.preventDefault();
+          deleteWall(selectedWallId);
+        } else if (selectedRoadId) {
+          e.preventDefault();
+          deleteRoad(selectedRoadId);
+        } else if (selectedId) {
           e.preventDefault();
           deleteElement(selectedId);
         }
@@ -595,7 +791,11 @@ export default function App() {
     addKeyframeForSelected,
     duplicateElement,
     deleteElement,
+    deleteWall,
+    deleteRoad,
     selectedId,
+    selectedWallId,
+    selectedRoadId,
     project.duration,
   ]);
 
@@ -1453,15 +1653,22 @@ export default function App() {
                 roads={project.roads}
                 keyframes={project.keyframes}
                 selectedId={selectedId}
+                selectedWallId={selectedWallId}
+                selectedRoadId={selectedRoadId}
                 activeCameraId={activeCameraId}
                 activeTool={activeTool}
                 wallDrawType={wallDrawType}
                 show180Line={hud.show180Line}
                 snapToGrid={snapToGrid}
                 theme={theme}
-                onSelectElement={setSelectedId}
+                onSelectElement={selectElement}
+                onSelectWall={selectWall}
+                onSelectRoad={selectRoad}
                 onSelectCamera={setActiveCameraId}
-                onUpdateElement={updateElement}
+                onUpdateElement={(id, patch) => {
+                  if (isPlaying) setIsPlaying(false);
+                  updateElement(id, patch);
+                }}
                 onAddWall={(w) =>
                   setProject((p) => ({
                     ...p,
@@ -1474,18 +1681,8 @@ export default function App() {
                     roads: [...p.roads, { ...r, id: uid('road') }],
                   }))
                 }
-                onDeleteWall={(id) =>
-                  setProject((p) => ({
-                    ...p,
-                    walls: p.walls.filter((w) => w.id !== id),
-                  }))
-                }
-                onDeleteRoad={(id) =>
-                  setProject((p) => ({
-                    ...p,
-                    roads: p.roads.filter((r) => r.id !== id),
-                  }))
-                }
+                onDeleteWall={deleteWall}
+                onDeleteRoad={deleteRoad}
                 onToggleSnap={() => setSnapToGrid((s) => !s)}
                 onToggle180Line={() =>
                   setHud((h) => ({ ...h, show180Line: !h.show180Line }))
@@ -1512,9 +1709,12 @@ export default function App() {
                 hud={hud}
                 onSelectCamera={(id) => {
                   setActiveCameraId(id);
-                  setSelectedId(id);
+                  selectElement(id);
                 }}
-                onUpdateCamera={(id, patch) => updateElement(id, patch)}
+                onUpdateCamera={(id, patch) => {
+                  if (isPlaying) setIsPlaying(false);
+                  updateElement(id, patch);
+                }}
                 onUpdateHud={(patch) => setHud((h) => ({ ...h, ...patch }))}
               />
             </div>
@@ -1542,13 +1742,28 @@ export default function App() {
 
           <InspectorPanel
             selectedElement={selectedElement}
+            selectedWall={selectedWall}
+            selectedRoad={selectedRoad}
             allElements={evaluatedElements}
+            keyframes={project.keyframes}
+            currentTime={currentTime}
+            fps={project.fps}
             environment={project.environment}
             floorMaterial={currentFloor}
             ambientLight={project.ambientLight}
             onUpdateElement={updateElement}
             onDuplicateElement={duplicateElement}
             onDeleteElement={deleteElement}
+            onUpdateWall={updateWall}
+            onDeleteWall={deleteWall}
+            onUpdateRoad={updateRoad}
+            onDeleteRoad={deleteRoad}
+            onSeek={(time) => {
+              setIsPlaying(false);
+              setCurrentTime(time);
+            }}
+            onDeleteKeyframe={deleteKeyframe}
+            onClearElementKeyframes={clearElementKeyframes}
             onChangeEnvironment={(env: EnvironmentPreset) =>
               setProject((p) => ({ ...p, environment: env }))
             }
@@ -1585,12 +1800,7 @@ export default function App() {
           onChangeDuration={(dur) => setProject((p) => ({ ...p, duration: dur }))}
           onChangeEasing={setEasing}
           onAddKeyframe={addKeyframeForSelected}
-          onDeleteKeyframe={(id) =>
-            setProject((p) => ({
-              ...p,
-              keyframes: p.keyframes.filter((k) => k.id !== id),
-            }))
-          }
+          onDeleteKeyframe={deleteKeyframe}
           onOpenVideoStudio={() => setShowVideoStudio(true)}
         />
       </div>
